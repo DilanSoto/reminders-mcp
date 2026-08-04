@@ -1,0 +1,15 @@
+[Unit]
+Description=iCloud Reminders MCP Server
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/reminders-mcp
+EnvironmentFile=/home/ubuntu/reminders-mcp/.env
+ExecStart=/home/ubuntu/reminders-mcp/venv/bin/python3 /home/ubuntu/reminders-mcp/server.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

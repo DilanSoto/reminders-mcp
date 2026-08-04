@@ -1,0 +1,12 @@
+# Caddyfile
+#
+# Replace YOUR-ELASTIC-IP with your EC2 instance's actual Elastic IP,
+# using dashes instead of dots, e.g. 54.123.45.67 -> 54-123-45-67
+#
+# sslip.io automatically resolves "54-123-45-67.sslip.io" to 54.123.45.67,
+# so Caddy can issue a real free HTTPS certificate for it via Let's Encrypt
+# with zero domain purchase and zero manual DNS setup.
+
+YOUR-ELASTIC-IP.sslip.io {
+    reverse_proxy localhost:8787
+}
