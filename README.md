@@ -1,7 +1,6 @@
-# iCloud Reminders MCP Server
+# iCloud Reminders and Calendar MCP Server
 
-Lets Claude read and manage your iCloud Reminders through a custom MCP
-connector — ask Claude "what's on my groceries list" or "add milk and eggs"
+Lets Claude read and manage your iCloud Reminders and Calendar through a custom MCP connector — ask Claude "what's on my groceries list" or "add milk and eggs" or "What do I need to do today"
 from any Claude client, including the iPhone app.
 
 ## Architecture
@@ -111,7 +110,12 @@ sudo nano /etc/caddy/Caddyfile
 
 ```
 54-123-45-67.sslip.io {
-    reverse_proxy localhost:8787
+    handle_path /REPLACE_WITH_YOUR_MCP_API_KEY/* {
+      reverse_proxy localhost:8787 {
+        header_up x-api-key "YOUR_MCP_API_KEY"
+      }
+    }
+    respond 404
 }
 ```
 
@@ -135,9 +139,10 @@ sudo systemctl status reminders-mcp   # confirm it's running
 ### 7. Test it's reachable
 
 ```bash
-curl -H "x-api-key: YOUR_KEY" https://54-123-45-67.sslip.io/mcp
+curl -i https://54-123-45-67.sslip.io/{YOUR_MCP_API_KEY}/mcp
 ```
 
+{YOUR_MCP_API_KEY} will be extracted from the path and Caddy will inject it as a request header.
 A response other than a connection error means it's working (a `406` here
 is expected and fine — it just means the request wasn't a full valid MCP
 handshake, which curl alone won't do).
@@ -151,9 +156,7 @@ including mobile.
 1. Go to claude.ai → **Customize → Connectors** → **"+"** → **Add custom
    connector**
 2. Name: `iCloud Reminders`
-3. URL: `https://54-123-45-67.sslip.io/mcp`
-4. **Advanced settings** → **Request headers** → add header `x-api-key`
-   with your generated key as the value
+3. URL: `https://54-123-45-67.sslip.io/{YOUR_MCP_API_KEY}/mcp`
 5. Click **Add**, then enable it in a conversation
 
 ### 9. Use it from your iPhone
@@ -164,6 +167,7 @@ Open the Claude app, start a conversation, enable the connector from the
 - "What's on my Groceries list?"
 - "Add milk and eggs to Groceries"
 - "Mark milk as done on Groceries"
+- "What do I need to do today?"
 
 ---
 
@@ -183,8 +187,7 @@ accounts, so it's left as a one-time manual step.
 
 ## Security
 
-- The server requires a valid `x-api-key` header on every request — without
-  it, requests are rejected with 401. Treat this key like a password.
+- The server requires a valid `YOUR_MCP_API_KEY` header in every request path — without it, requests are rejected with 401. Treat this key like a password.
 - Your Apple app-specific password only grants limited access and can be
   revoked anytime from appleid.apple.com without touching your main
   password.
@@ -210,7 +213,7 @@ continuously — stop the instance when not in use to avoid ongoing charges.
   security group (Let's Encrypt needs it briefly for verification), and
   that the sslip.io hostname matches your Elastic IP exactly.
 - **401 Unauthorized from your own curl test** → double-check the
-  `x-api-key` header value matches `MCP_API_KEY` in `.env` exactly, no
+  `YOUR_MCP_API_KEY` in URL `https://54-123-45-67.sslip.io/{YOUR_MCP_API_KEY}/mcp` matches `MCP_API_KEY` in `.env` exactly, no
   trailing whitespace.
 - **Service won't start** → `sudo journalctl -u reminders-mcp -e` to see
   the actual error; usually a missing/incorrect `.env` value.
