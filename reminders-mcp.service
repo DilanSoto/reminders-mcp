@@ -1,15 +1,27 @@
 [Unit]
 Description=iCloud Reminders MCP Server
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-User=ubuntu
-WorkingDirectory=/home/ubuntu/reminders-mcp
-EnvironmentFile=/home/ubuntu/reminders-mcp/.env
-ExecStart=/home/ubuntu/reminders-mcp/venv/bin/python3 /home/ubuntu/reminders-mcp/server.py
-Restart=on-failure
+User=reminders
+Group=reminders
+WorkingDirectory=/opt/reminders-mcp
+EnvironmentFile=/opt/reminders-mcp/.env
+ExecStart=/opt/reminders-mcp/venv/bin/python /opt/reminders-mcp/server.py
+Restart=always
 RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/opt/reminders-mcp
+# The trusted iCloud session lives here (owner-only).
+StateDirectory=reminders-mcp
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/reminders-mcp
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target
