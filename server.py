@@ -1,171 +1,305 @@
 """
-iCloud Reminders MCP Server (CalDAV-based)
---------------------------------------------
-Works on Windows, Mac, or Linux — talks to iCloud directly over CalDAV,
-no AppleScript or Mac required.
+iCloud Reminders MCP Server (CloudKit via pyicloud)
+---------------------------------------------------
+Lets Claude read and manage your *current* Apple Reminders (the ones in the
+Reminders app since iOS 13) from any Claude client, including the iPhone app.
 
-Runs as a remote HTTP server so the Claude iPhone app can connect to it
-over the internet (not just local stdio).
+Why not CalDAV: once an account's Reminders are "upgraded" (iOS 13+, i.e.
+practically every account today), Apple stores them in CloudKit and the
+CalDAV endpoint only shows an empty legacy list named "Reminders ⚠️".
+pyicloud talks to the same CloudKit service icloud.com uses.
 
-Setup:
-  1. Go to appleid.apple.com -> Sign-In and Security -> App-Specific Passwords
-     -> generate one. This is NOT your normal Apple ID password.
-  2. Set environment variables (see README) for your Apple ID email,
-     the app-specific password, and a secret token you make up yourself
-     (used to keep strangers from calling your server).
-  3. pip install -r requirements.txt
-  4. python server.py
+Auth model:
+  - Log in ONCE with your Apple ID password + a 2FA code using login.py.
+    The password is never stored: only the trusted iCloud session (cookies)
+    in ICLOUD_SESSION_DIR, which this server reuses.
+  - Apple expires trusted sessions after weeks/months. When that happens
+    the tools say so and you re-run login.py.
 
 Tools exposed:
   - list_reminder_lists()
   - get_pending_reminders(list_name)
-  - add_reminder(list_name, title)
+  - get_due_reminders(days_ahead)
+  - add_reminder(list_name, title, notes, due)
   - complete_reminder(list_name, title)
 """
 
 import os
+
+# No desktop keyring on a server: make pyicloud's password lookup return None
+# instead of raising. Must be set before pyicloud imports keyring.
+os.environ.setdefault("PYTHON_KEYRING_BACKEND", "keyring.backends.null.Keyring")
+
 import secrets
-import caldav
+import threading
+import unicodedata
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
 from mcp.server.fastmcp import FastMCP
-from starlette.applications import Starlette
+from pyicloud import PyiCloudService
+from pyicloud.exceptions import PyiCloudException
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-APPLE_ID = os.environ.get("APPLE_ID")
-APP_SPECIFIC_PASSWORD = os.environ.get("APPLE_APP_PASSWORD")
+APPLE_ID = os.environ.get("APPLE_ID", "").strip().lower()
+SESSION_DIR = os.environ.get("ICLOUD_SESSION_DIR", os.path.expanduser("~/.reminders-mcp"))
+TZ = ZoneInfo(os.environ.get("REMINDERS_TZ", "America/Puerto_Rico"))
 PORT = int(os.environ.get("PORT", "8787"))
-# Listen on localhost only: Caddy (same machine) is the one public entry
-# point. Set BIND_HOST=0.0.0.0 only if the proxy runs on another host.
+# Listen on localhost only: the reverse proxy (same machine) is the one public
+# entry point. Set BIND_HOST=0.0.0.0 only if the proxy runs on another host.
 BIND_HOST = os.environ.get("BIND_HOST", "127.0.0.1")
 
 # Required: a secret you make up yourself. Anyone with this key can read/
-# write your reminders, so treat it like a password. Set it as an env var,
-# never commit it to git.
+# write your reminders, so treat it like a password.
 API_KEY = os.environ.get("MCP_API_KEY")
 
-if not APPLE_ID or not APP_SPECIFIC_PASSWORD:
-    raise RuntimeError(
-        "Set APPLE_ID and APPLE_APP_PASSWORD environment variables before running. "
-        "See README.md for how to generate an app-specific password."
-    )
+if not APPLE_ID:
+    raise RuntimeError("Set APPLE_ID (your Apple ID email) before running.")
 
 if not API_KEY:
     raise RuntimeError(
         "Set MCP_API_KEY to a secret string of your choosing before running. "
-        "This server is reachable from the public internet, so it must require "
-        "a key. Generate one with: python -c \"import secrets; print(secrets.token_urlsafe(32))\""
+        "Generate one with: python -c \"import secrets; print(secrets.token_urlsafe(32))\""
     )
 
-CALDAV_URL = "https://caldav.icloud.com"
+RELOGIN_HINT = (
+    "The iCloud session is missing or expired. Ask the owner to log in again "
+    "on the server (login.py / reminders-icloud-login) with their Apple ID "
+    "password and a 2FA code."
+)
 
 # host="0.0.0.0" here is NOT the listen address (uvicorn.run below decides
 # that). It keeps FastMCP from enabling its localhost-only Host-header check,
-# which would reject requests Caddy forwards for the sslip.io hostname.
+# which would reject requests the proxy forwards for the public hostname.
 mcp = FastMCP("icloud-reminders", host="0.0.0.0", port=PORT)
 
-
-def get_client():
-    return caldav.DAVClient(
-        url=CALDAV_URL,
-        username=APPLE_ID,
-        password=APP_SPECIFIC_PASSWORD,
-    )
+# pyicloud sessions are not thread-safe and one process must own the cookie
+# directory, so every iCloud call goes through this lock.
+_lock = threading.Lock()
+_api: PyiCloudService | None = None
 
 
-def get_calendars():
-    """Return only Reminders lists (collections that hold VTODOs).
-
-    iCloud returns event calendars (Home, Work...) and Reminders lists from
-    the same CalDAV endpoint; event-only calendars are skipped here.
-    """
-    client = get_client()
-    principal = client.principal()
-    lists = []
-    for cal in principal.calendars():
-        try:
-            components = cal.get_supported_components()
-        except Exception:
-            components = None  # unknown -> keep it rather than hide a list
-        if components is None or "VTODO" in components:
-            lists.append(cal)
-    return lists
+class SessionExpired(Exception):
+    pass
 
 
-def find_list(list_name: str):
-    for cal in get_calendars():
-        if cal.name and cal.name.strip().lower() == list_name.strip().lower():
-            return cal
-    return None
+def _open_session() -> PyiCloudService:
+    """Reuse the trusted session saved by login.py (no password needed)."""
+    try:
+        api = PyiCloudService(
+            APPLE_ID,
+            None,
+            cookie_directory=SESSION_DIR,
+            refresh_interval=None,  # no background Find My polling
+        )
+    except PyiCloudException as e:
+        raise SessionExpired(str(e)) from e
+    if api.requires_2fa or api.requires_2sa or not api.is_trusted_session:
+        raise SessionExpired("session not trusted")
+    return api
+
+
+def _reminders():
+    global _api
+    if _api is None:
+        _api = _open_session()
+    return _api.reminders
+
+
+def _with_icloud(fn):
+    """Run fn(reminders_service); on an auth/API failure reopen once."""
+    global _api
+    with _lock:
+        for attempt in (1, 2):
+            try:
+                return fn(_reminders())
+            except SessionExpired:
+                _api = None
+                return RELOGIN_HINT
+            except PyiCloudException as e:
+                _api = None
+                if attempt == 2:
+                    return f"iCloud error ({type(e).__name__}): {str(e)[:200]}"
+
+
+def _norm(s: str) -> str:
+    """Case-, space- and accent-insensitive key ("Súper" == "super")."""
+    s = unicodedata.normalize("NFKD", s or "")
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return " ".join(s.casefold().split())
+
+
+def _find_list(svc, list_name: str):
+    """Exact (case/space-insensitive) match first, then a unique partial match."""
+    lists = [l for l in svc.lists() if not l.deleted and not l.is_group]
+    want = _norm(list_name)
+    exact = [l for l in lists if _norm(l.title) == want]
+    if exact:
+        return exact[0], lists
+    partial = [l for l in lists if want and want in _norm(l.title)]
+    if len(partial) == 1:
+        return partial[0], lists
+    return None, lists
+
+
+def _no_list(list_name: str, lists) -> str:
+    names = ", ".join(l.title for l in lists) or "(none)"
+    return f'No list named "{list_name}". Available lists: {names}'
+
+
+def _fmt_due(r) -> str:
+    if not r.due_date:
+        return ""
+    d = r.due_date
+    if d.tzinfo is not None:
+        d = d.astimezone(TZ)
+    return f" (due {d:%Y-%m-%d})" if r.all_day else f" (due {d:%Y-%m-%d %H:%M})"
+
+
+def _fmt(r, with_list: str = "") -> str:
+    line = f"- {r.title}{_fmt_due(r)}"
+    if r.flagged:
+        line += " [flagged]"
+    if with_list:
+        line += f" — {with_list}"
+    if r.desc:
+        line += f"\n    notes: {r.desc.strip()[:200]}"
+    return line
+
+
+def _pending(svc, lst):
+    res = svc.list_reminders(lst, include_completed=False, download_assets=False)
+    return [r for r in res.reminders if not r.completed and not r.deleted]
+
+
+def _parse_due(due: str):
+    """'' -> None; 'YYYY-MM-DD' -> all-day; 'YYYY-MM-DD HH:MM' -> local time."""
+    due = (due or "").strip()
+    if not due:
+        return None, False
+    try:
+        d = date.fromisoformat(due)
+        return datetime.combine(d, time(9, 0), tzinfo=TZ), True
+    except ValueError:
+        pass
+    dt = datetime.fromisoformat(due.replace(" ", "T"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=TZ)
+    return dt, False
 
 
 @mcp.tool()
 def list_reminder_lists() -> str:
-    """Return the names of all Reminders lists in this iCloud account, one per line."""
-    cals = get_calendars()
-    names = [c.name for c in cals if c.name]
-    if not names:
-        return "No reminder lists found."
-    return "\n".join(names)
+    """Return the names of all Reminders lists, with how many pending items each has."""
+
+    def run(svc):
+        lists = [l for l in svc.lists() if not l.deleted and not l.is_group]
+        if not lists:
+            return "No reminder lists found."
+        return "\n".join(f"{l.title} ({len(_pending(svc, l))} pending)" for l in lists)
+
+    return _with_icloud(run)
 
 
 @mcp.tool()
 def get_pending_reminders(list_name: str) -> str:
-    """Get all incomplete reminders (VTODOs) in the given list."""
-    cal = find_list(list_name)
-    if cal is None:
-        return f'No list named "{list_name}" found. Use list_reminder_lists() to see options.'
+    """Get all incomplete reminders in the given list, with due dates and notes."""
 
-    todos = cal.todos()
-    pending = []
-    for todo in todos:
-        comp = todo.icalendar_component
-        status = comp.get("status", "NEEDS-ACTION")
-        if str(status).upper() != "COMPLETED":
-            pending.append(str(comp.get("summary", "(untitled)")))
+    def run(svc):
+        lst, lists = _find_list(svc, list_name)
+        if lst is None:
+            return _no_list(list_name, lists)
+        items = _pending(svc, lst)
+        if not items:
+            return f'The "{lst.title}" list has no pending items.'
+        return "\n".join(_fmt(r) for r in items)
 
-    if not pending:
-        return f'The "{list_name}" list has no pending items.'
-    return "\n".join(pending)
+    return _with_icloud(run)
 
 
 @mcp.tool()
-def add_reminder(list_name: str, title: str) -> str:
-    """Add a new reminder with the given title to the given list."""
-    cal = find_list(list_name)
-    if cal is None:
-        return (
-            f'No list named "{list_name}" found. '
-            f"Create it in the Reminders app first, then try again "
-            f"(CalDAV can't create new top-level lists reliably on iCloud)."
+def get_due_reminders(days_ahead: int = 0) -> str:
+    """Pending reminders across ALL lists that are overdue or due within
+    `days_ahead` days (0 = today). Use for "what do I have to do today/this week"."""
+
+    def run(svc):
+        days = max(0, min(int(days_ahead), 60))
+        end = datetime.combine(datetime.now(TZ).date() + timedelta(days=days), time.max, tzinfo=TZ)
+        rows = []
+        for lst in svc.lists():
+            if lst.deleted or lst.is_group:
+                continue
+            for r in _pending(svc, lst):
+                if r.due_date:
+                    d = r.due_date if r.due_date.tzinfo else r.due_date.replace(tzinfo=TZ)
+                    if d <= end:
+                        rows.append((d, _fmt(r, lst.title)))
+        if not rows:
+            return "Nothing overdue or due in that window."
+        rows.sort(key=lambda x: x[0])
+        return "\n".join(line for _, line in rows)
+
+    return _with_icloud(run)
+
+
+@mcp.tool()
+def add_reminder(list_name: str, title: str, notes: str = "", due: str = "") -> str:
+    """Add a reminder to an existing list. `due` is optional: 'YYYY-MM-DD' for a
+    day, or 'YYYY-MM-DD HH:MM' for a time (local time of the owner)."""
+    try:
+        due_dt, all_day = _parse_due(due)
+    except ValueError:
+        return f'Could not read due date "{due}". Use YYYY-MM-DD or YYYY-MM-DD HH:MM.'
+
+    def run(svc):
+        lst, lists = _find_list(svc, list_name)
+        if lst is None:
+            return _no_list(list_name, lists) + " (create the list in the Reminders app first)."
+        svc.create(
+            list_id=lst,
+            title=title.strip(),
+            desc=notes.strip(),
+            due_date=due_dt,
+            all_day=all_day,
         )
-    cal.save_todo(summary=title)
-    return f'Added "{title}" to "{list_name}".'
+        when = f" for {due}" if due_dt else ""
+        return f'Added "{title.strip()}" to "{lst.title}"{when}.'
+
+    return _with_icloud(run)
 
 
 @mcp.tool()
 def complete_reminder(list_name: str, title: str) -> str:
-    """Mark the reminder with the given title as completed in the given list."""
-    cal = find_list(list_name)
-    if cal is None:
-        return f'No list named "{list_name}" found.'
+    """Mark the pending reminder with the given title as completed in the given list."""
 
-    todos = cal.todos()
-    for todo in todos:
-        comp = todo.icalendar_component
-        summary = str(comp.get("summary", ""))
-        status = str(comp.get("status", "NEEDS-ACTION")).upper()
-        if summary.strip().lower() == title.strip().lower() and status != "COMPLETED":
-            todo.complete()
-            return f'Marked "{title}" as done in "{list_name}".'
+    def run(svc):
+        lst, lists = _find_list(svc, list_name)
+        if lst is None:
+            return _no_list(list_name, lists)
+        want = _norm(title)
+        items = _pending(svc, lst)
+        matches = [r for r in items if _norm(r.title) == want]
+        if not matches:
+            matches = [r for r in items if want and want in _norm(r.title)]
+        if not matches:
+            return f'No pending reminder titled "{title}" in "{lst.title}".'
+        if len(matches) > 1:
+            names = "; ".join(r.title for r in matches)
+            return f'Several pending reminders match "{title}": {names}. Use the exact title.'
+        r = matches[0]
+        r.completed = True
+        svc.update(r)
+        return f'Marked "{r.title}" as done in "{lst.title}".'
 
-    return f'No pending reminder titled "{title}" found in "{list_name}".'
+    return _with_icloud(run)
 
 
 class ApiKeyMiddleware(BaseHTTPMiddleware):
     """
     Requires a valid API key on every request, since this server is reachable
-    from the public internet. Caddy takes the key from the URL path
+    from the public internet. The reverse proxy takes the key from the URL path
     (https://HOST/<MCP_API_KEY>/mcp) and forwards it as the 'x-api-key'
     header — see Caddyfile.
     """
