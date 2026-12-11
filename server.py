@@ -68,9 +68,22 @@ def get_client():
 
 
 def get_calendars():
+    """Return only Reminders lists (collections that hold VTODOs).
+
+    iCloud returns event calendars (Home, Work...) and Reminders lists from
+    the same CalDAV endpoint; event-only calendars are skipped here.
+    """
     client = get_client()
     principal = client.principal()
-    return principal.calendars()
+    lists = []
+    for cal in principal.calendars():
+        try:
+            components = cal.get_supported_components()
+        except Exception:
+            components = None  # unknown -> keep it rather than hide a list
+        if components is None or "VTODO" in components:
+            lists.append(cal)
+    return lists
 
 
 def find_list(list_name: str):
@@ -146,14 +159,16 @@ def complete_reminder(list_name: str, title: str) -> str:
 class ApiKeyMiddleware(BaseHTTPMiddleware):
     """
     Requires a valid API key on every request, since this server is reachable
-    from the public internet. Claude sends custom headers as configured in
-    the connector's "Advanced settings" (Request headers) — we check for
-    'x-api-key' here to match that.
+    from the public internet. Caddy takes the key from the URL path
+    (https://HOST/<MCP_API_KEY>/mcp) and forwards it as the 'x-api-key'
+    header — see Caddyfile.
     """
 
     async def dispatch(self, request: Request, call_next):
         provided = request.headers.get("x-api-key", "")
-        if not secrets.compare_digest(provided, API_KEY):
+        # Compare as bytes: compare_digest raises TypeError (-> 500) on
+        # non-ASCII str input, so a junk header must still get a clean 401.
+        if not secrets.compare_digest(provided.encode(), API_KEY.encode()):
             return JSONResponse({"error": "unauthorized"}, status_code=401)
         return await call_next(request)
 

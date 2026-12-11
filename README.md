@@ -1,6 +1,6 @@
-# iCloud Reminders and Calendar MCP Server
+# iCloud Reminders MCP Server
 
-Lets Claude read and manage your iCloud Reminders and Calendar through a custom MCP connector — ask Claude "what's on my groceries list" or "add milk and eggs" or "What do I need to do today"
+Lets Claude read and manage your iCloud Reminders through a custom MCP connector — ask Claude "what's on my groceries list" or "add milk and eggs"
 from any Claude client, including the iPhone app.
 
 ## Architecture
@@ -105,8 +105,11 @@ Edit the Caddyfile to use your actual Elastic IP (dots replaced with
 dashes), e.g. if your IP is `54.123.45.67`:
 
 ```bash
-sudo nano /etc/caddy/Caddyfile
+sudo cp Caddyfile /etc/caddy/Caddyfile
+sudo nano /etc/caddy/Caddyfile   # set your IP and your MCP_API_KEY (2 places)
 ```
+
+It should end up looking like this:
 
 ```
 54-123-45-67.sslip.io {
@@ -167,7 +170,6 @@ Open the Claude app, start a conversation, enable the connector from the
 - "What's on my Groceries list?"
 - "Add milk and eggs to Groceries"
 - "Mark milk as done on Groceries"
-- "What do I need to do today?"
 
 ---
 
@@ -187,7 +189,7 @@ accounts, so it's left as a one-time manual step.
 
 ## Security
 
-- The server requires a valid `YOUR_MCP_API_KEY` header in every request path — without it, requests are rejected with 401. Treat this key like a password.
+- The server requires a valid `x-api-key` header on every request — without it, requests are rejected with 401. Caddy adds that header only for requests whose path starts with your key, so the connector URL itself is the secret: treat it like a password.
 - Your Apple app-specific password only grants limited access and can be
   revoked anytime from appleid.apple.com without touching your main
   password.
