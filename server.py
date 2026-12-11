@@ -32,6 +32,7 @@ os.environ.setdefault("PYTHON_KEYRING_BACKEND", "keyring.backends.null.Keyring")
 
 import secrets
 import threading
+import time as _time
 import unicodedata
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -80,6 +81,12 @@ mcp = FastMCP("icloud-reminders", host="0.0.0.0", port=PORT)
 _lock = threading.Lock()
 _api: PyiCloudService | None = None
 
+# Discovering lists makes Apple replay the whole Reminders change feed
+# (~15 s on a real account), while reading one list is ~0.5 s. Lists rarely
+# change, so cache them; a lookup miss forces a fresh discovery.
+LISTS_TTL_S = 6 * 3600
+_lists_cache: tuple[float, list] | None = None
+
 
 class SessionExpired(Exception):
     pass
@@ -108,9 +115,17 @@ def _reminders():
     return _api.reminders
 
 
+def _get_lists(svc, force: bool = False) -> list:
+    global _lists_cache
+    if force or _lists_cache is None or _time.time() - _lists_cache[0] > LISTS_TTL_S:
+        fresh = [l for l in svc.lists() if not l.deleted and not l.is_group]
+        _lists_cache = (_time.time(), fresh)
+    return _lists_cache[1]
+
+
 def _with_icloud(fn):
     """Run fn(reminders_service); on an auth/API failure reopen once."""
-    global _api
+    global _api, _lists_cache
     with _lock:
         for attempt in (1, 2):
             try:
@@ -120,6 +135,7 @@ def _with_icloud(fn):
                 return RELOGIN_HINT
             except PyiCloudException as e:
                 _api = None
+                _lists_cache = None
                 if attempt == 2:
                     return f"iCloud error ({type(e).__name__}): {str(e)[:200]}"
 
@@ -131,17 +147,23 @@ def _norm(s: str) -> str:
     return " ".join(s.casefold().split())
 
 
-def _find_list(svc, list_name: str):
-    """Exact (case/space-insensitive) match first, then a unique partial match."""
-    lists = [l for l in svc.lists() if not l.deleted and not l.is_group]
+def _match_list(lists: list, list_name: str):
+    """Exact (case/space/accent-insensitive) match first, then a unique partial one."""
     want = _norm(list_name)
     exact = [l for l in lists if _norm(l.title) == want]
     if exact:
-        return exact[0], lists
+        return exact[0]
     partial = [l for l in lists if want and want in _norm(l.title)]
-    if len(partial) == 1:
-        return partial[0], lists
-    return None, lists
+    return partial[0] if len(partial) == 1 else None
+
+
+def _find_list(svc, list_name: str):
+    lists = _get_lists(svc)
+    found = _match_list(lists, list_name)
+    if found is None:  # maybe a new/renamed list: rediscover once
+        lists = _get_lists(svc, force=True)
+        found = _match_list(lists, list_name)
+    return found, lists
 
 
 def _no_list(list_name: str, lists) -> str:
@@ -195,7 +217,7 @@ def list_reminder_lists() -> str:
     """Return the names of all Reminders lists, with how many pending items each has."""
 
     def run(svc):
-        lists = [l for l in svc.lists() if not l.deleted and not l.is_group]
+        lists = _get_lists(svc)
         if not lists:
             return "No reminder lists found."
         return "\n".join(f"{l.title} ({len(_pending(svc, l))} pending)" for l in lists)
@@ -228,9 +250,7 @@ def get_due_reminders(days_ahead: int = 0) -> str:
         days = max(0, min(int(days_ahead), 60))
         end = datetime.combine(datetime.now(TZ).date() + timedelta(days=days), time.max, tzinfo=TZ)
         rows = []
-        for lst in svc.lists():
-            if lst.deleted or lst.is_group:
-                continue
+        for lst in _get_lists(svc):
             for r in _pending(svc, lst):
                 if r.due_date:
                     d = r.due_date if r.due_date.tzinfo else r.due_date.replace(tzinfo=TZ)
@@ -313,6 +333,11 @@ class ApiKeyMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
+def _warm_up():
+    """Fill the list cache at startup so the first real request is fast."""
+    _with_icloud(lambda svc: _get_lists(svc, force=True))
+
+
 # Wrap the MCP app with the auth middleware before serving it.
 app = mcp.streamable_http_app()
 app.add_middleware(ApiKeyMiddleware)
@@ -321,4 +346,5 @@ app.add_middleware(ApiKeyMiddleware)
 if __name__ == "__main__":
     import uvicorn
 
+    threading.Thread(target=_warm_up, daemon=True).start()
     uvicorn.run(app, host=BIND_HOST, port=PORT)
