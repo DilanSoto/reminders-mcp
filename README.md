@@ -193,8 +193,10 @@ accounts, so it's left as a one-time manual step.
 - Your Apple app-specific password only grants limited access and can be
   revoked anytime from appleid.apple.com without touching your main
   password.
-- The EC2 security group only allows inbound 22/80/443 — the MCP server's
-  actual port (8787) is only reachable via `localhost`, through Caddy.
+- The MCP server listens on `127.0.0.1:8787` only (override with
+  `BIND_HOST` if your proxy runs on another machine), so it is reachable
+  only through Caddy, whatever the firewall says. The EC2 security group
+  only allows inbound 22/80/443 on top of that.
 - Never commit your real `.env` file — `.gitignore` is already set up to
   exclude it. Only `.env.example` (placeholder values) should be in git.
 

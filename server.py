@@ -35,6 +35,9 @@ from starlette.responses import JSONResponse
 APPLE_ID = os.environ.get("APPLE_ID")
 APP_SPECIFIC_PASSWORD = os.environ.get("APPLE_APP_PASSWORD")
 PORT = int(os.environ.get("PORT", "8787"))
+# Listen on localhost only: Caddy (same machine) is the one public entry
+# point. Set BIND_HOST=0.0.0.0 only if the proxy runs on another host.
+BIND_HOST = os.environ.get("BIND_HOST", "127.0.0.1")
 
 # Required: a secret you make up yourself. Anyone with this key can read/
 # write your reminders, so treat it like a password. Set it as an env var,
@@ -56,6 +59,9 @@ if not API_KEY:
 
 CALDAV_URL = "https://caldav.icloud.com"
 
+# host="0.0.0.0" here is NOT the listen address (uvicorn.run below decides
+# that). It keeps FastMCP from enabling its localhost-only Host-header check,
+# which would reject requests Caddy forwards for the sslip.io hostname.
 mcp = FastMCP("icloud-reminders", host="0.0.0.0", port=PORT)
 
 
@@ -181,4 +187,4 @@ app.add_middleware(ApiKeyMiddleware)
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=PORT)
+    uvicorn.run(app, host=BIND_HOST, port=PORT)
